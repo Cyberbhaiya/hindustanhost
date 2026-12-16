@@ -1,336 +1,359 @@
 #!/usr/bin/env python3
 """
-Video Downloader API — Vercel deployment.
-Uses yt-dlp under the hood. Info + direct stream + proxy download.
+WebPage Copier API — SaveWeb2ZIP-style
+URL do → HTML + सभी assets (CSS/JS/Images/Fonts) डाउनलोड करके ZIP दो।
 """
 
 import os
 import re
 import time
-import json
-from typing import Optional, Dict, Tuple
+from io import BytesIO
+from urllib.parse import urljoin, urlparse
+from zipfile import ZipFile, ZIP_DEFLATED
 
-from flask import Flask, request, jsonify, Response, stream_with_context
+from flask import Flask, request, jsonify, send_file
 from flask_cors import CORS
 import requests
-import yt_dlp
+from bs4 import BeautifulSoup
 
 app = Flask(__name__)
 CORS(app)
 
-CACHE_TTL = int(os.getenv("CACHE_TTL", "600"))
-CACHE: Dict[str, Tuple[float, dict]] = {}
+# ---------- Config ----------
+TIMEOUT = 25
+MAX_ASSETS = 300              # ज़्यादा से ज़्यादा कितने assets
+MAX_ASSET_SIZE = 8 * 1024 * 1024   # 8 MB per asset
+CACHE_TTL = 600
+SOURCE_CACHE = {}
 
-ALLOWED_HOSTS = (
-    "pornhub.com",
-    "www.pornhub.com",
-    "m.pornhub.com",
-    "de.pornhub.com",
-    "fr.pornhub.com",
-    "jp.pornhub.com",
-    "it.pornhub.com",
-    "es.pornhub.com",
-    "nl.pornhub.com",
-    "pt.pornhub.com",
-    "pl.pornhub.com",
-    "ru.pornhub.com",
-    "pornhub.org",
-    "pornhubpremium.com",
-)
+HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/120.0.0.0 Safari/537.36"
+    ),
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9",
+}
 
-URL_RE = re.compile(r"^https?://", re.I)
-
-UA = (
-    "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
-)
+session = requests.Session()
+session.headers.update(HEADERS)
 
 
-def _cache_get(url: str):
-    item = CACHE.get(url)
-    if item and (time.time() - item[0]) < CACHE_TTL:
-        return item[1]
-    return None
-
-
-def _cache_set(url: str, data: dict):
-    CACHE[url] = (time.time(), data)
-
-
-def _is_allowed(url: str) -> bool:
-    if not url or not URL_RE.match(url):
-        return False
-    m = re.match(r"^https?://([^/]+)", url, re.I)
-    if not m:
-        return False
-    host = m.group(1).lower()
-    return any(host == h or host.endswith("." + h) for h in ALLOWED_HOSTS)
-
-
-def _ydl_opts(extra: Optional[dict] = None) -> dict:
-    opts = {
-        "quiet": True,
-        "no_warnings": True,
-        "skip_download": True,
-        "noplaylist": True,
-        "socket_timeout": 20,
-        "http_headers": {
-            "User-Agent": UA,
-            "Accept-Language": "en-US,en;q=0.9",
-        },
-        "extractor_args": {
-            "pornhub": {"skip": ["trailer"]},
-        },
-    }
-    if extra:
-        opts.update(extra)
-    return opts
-
-
-def extract_info(url: str, flatten: bool = False) -> Tuple[Optional[dict], Optional[str]]:
-    cached = _cache_get(url)
-    if cached and not flatten:
-        return cached, None
-
-    opts = _ydl_opts({"extract_flat": False} if not flatten else {"extract_flat": True})
+# ---------- Helpers ----------
+def is_valid_url(url: str) -> bool:
     try:
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(url, download=False)
-    except yt_dlp.utils.DownloadError as e:
-        return None, f"extract_failed: {str(e)[:200]}"
-    except Exception as e:
-        return None, f"unexpected_error: {type(e).__name__}"
-
-    if not info:
-        return None, "no_info"
-
-    _cache_set(url, info)
-    return info, None
+        p = urlparse(url)
+        return p.scheme in ("http", "https") and bool(p.netloc)
+    except Exception:
+        return False
 
 
-def normalize_formats(info: dict) -> list:
-    out = []
-    for f in info.get("formats") or []:
-        if not f.get("url"):
+def sanitize_filename(name: str) -> str:
+    name = name.split("?")[0].split("#")[0]
+    name = re.sub(r"[^A-Za-z0-9._-]", "_", name)
+    return name or "file"
+
+
+def get_asset_path(url: str, base_domain: str) -> str:
+    """URL को local relative path में बदलो."""
+    p = urlparse(url)
+    path = p.path.lstrip("/") or "index"
+    if p.netloc and p.netloc != base_domain:
+        return f"external/{sanitize_filename(p.netloc)}/{path}"
+    return path
+
+
+def is_skippable(val: str) -> bool:
+    if not val:
+        return True
+    v = val.strip().lower()
+    return v.startswith(("data:", "javascript:", "#", "mailto:", "tel:", "blob:"))
+
+
+def fetch_html(url: str):
+    try:
+        r = session.get(url, timeout=TIMEOUT)
+        r.raise_for_status()
+        return r.text, None
+    except requests.RequestException as e:
+        return None, str(e)
+
+
+def download_asset(url: str):
+    try:
+        r = session.get(url, timeout=TIMEOUT, stream=True)
+        r.raise_for_status()
+        cl = r.headers.get("Content-Length")
+        if cl and int(cl) > MAX_ASSET_SIZE:
+            return None, "too_large"
+        content = r.content
+        if len(content) > MAX_ASSET_SIZE:
+            return None, "too_large"
+        return content, None
+    except requests.RequestException as e:
+        return None, str(e)
+
+
+def extract_css_urls(css: str):
+    urls = re.findall(r'url\(\s*[\'"]?([^\'")]+)[\'"]?\s*\)', css)
+    return [u.strip() for u in urls if u.strip() and not u.strip().startswith("data:")]
+
+
+def rewrite_css(css: str, css_url: str, asset_map: dict) -> str:
+    """CSS के अंदर url(...) को local path में बदलो."""
+    css_dir = os.path.dirname(asset_map.get(css_url, ""))
+
+    def repl(match):
+        raw = match.group(1).strip().strip('\'"')
+        if raw.startswith(("data:", "#")):
+            return match.group(0)
+        full = urljoin(css_url, raw)
+        local = asset_map.get(full)
+        if local:
+            rel = os.path.relpath(local, css_dir) if css_dir else local
+            return f"url({rel})"
+        return match.group(0)
+
+    return re.sub(r'url\(\s*[\'"]?([^\'")]+)[\'"]?\s*\)', repl, css)
+
+
+def build_zip(url: str):
+    """Main: HTML + assets डाउनलोड करके ZIP buffer बनाओ."""
+    html, err = fetch_html(url)
+    if err:
+        return None, None, f"fetch_failed: {err}"
+
+    base_domain = urlparse(url).netloc
+    soup = BeautifulSoup(html, "html.parser")
+
+    # ---------- 1. सभी asset links collect करो ----------
+    asset_entries = []  # (full_url, kind)
+
+    tag_attr_map = [
+        ("img", "src"),
+        ("script", "src"),
+        ("link", "href"),
+        ("source", "src"),
+        ("video", "src"),
+        ("video", "poster"),
+        ("audio", "src"),
+        ("iframe", "src"),
+    ]
+
+    for tag_name, attr in tag_attr_map:
+        for tag in soup.find_all(tag_name):
+            if attr == "href" and tag_name == "link":
+                rel = tag.get("rel", [])
+                if isinstance(rel, str):
+                    rel = [rel]
+                if not any(r in ("stylesheet", "icon", "shortcut",
+                                 "apple-touch-icon", "preload") for r in rel):
+                    continue
+            val = tag.get(attr)
+            if not val or is_skippable(val):
+                continue
+            asset_entries.append((urljoin(url, val.strip()), tag_name))
+
+    # srcset (img/source)
+    for tag in soup.find_all(srcset=True):
+        for part in tag["srcset"].split(","):
+            segs = part.strip().split(" ")
+            if segs and segs[0] and not is_skippable(segs[0]):
+                asset_entries.append((urljoin(url, segs[0]), "srcset"))
+
+    # Deduplicate + limit
+    seen = set()
+    unique = []
+    for u, k in asset_entries:
+        if u not in seen:
+            seen.add(u)
+            unique.append((u, k))
+    unique = unique[:MAX_ASSETS]
+
+    # ---------- 2. Assets डाउनलोड ----------
+    asset_map = {}   # full_url -> local_path
+    asset_bytes = {} # local_path -> bytes
+    failed = []
+
+    for i, (asset_url, _kind) in enumerate(unique):
+        local_path = get_asset_path(asset_url, base_domain)
+        if local_path in asset_bytes:
+            base, ext = os.path.splitext(local_path)
+            local_path = f"{base}_{i}{ext}"
+
+        content, derr = download_asset(asset_url)
+        if derr or content is None:
+            failed.append({"url": asset_url, "error": derr})
             continue
-        out.append({
-            "format_id": f.get("format_id"),
-            "ext": f.get("ext"),
-            "quality": f.get("format_note") or f.get("resolution") or f.get("height"),
-            "height": f.get("height"),
-            "width": f.get("width"),
-            "fps": f.get("fps"),
-            "vcodec": f.get("vcodec"),
-            "acodec": f.get("acodec"),
-            "filesize": f.get("filesize") or f.get("filesize_approx"),
-            "tbr": f.get("tbr"),
-            "protocol": f.get("protocol"),
-            "url": f.get("url"),
-        })
-    # sort by height desc (None last)
-    out.sort(key=lambda x: (x.get("height") or 0), reverse=True)
-    return out
+        asset_map[asset_url] = local_path
+        asset_bytes[local_path] = content
 
+    # ---------- 3. CSS के अंदर nested assets ----------
+    css_entries = [(u, p) for u, p in asset_map.items() if p.lower().endswith(".css")]
+    nested = []
+    for css_url, css_local in css_entries:
+        try:
+            css_text = asset_bytes[css_local].decode("utf-8", errors="ignore")
+            for n in extract_css_urls(css_text):
+                nfull = urljoin(css_url, n)
+                if nfull not in asset_map:
+                    nested.append((nfull, css_url))
+        except Exception:
+            continue
 
-def summarize(info: dict, include_formats: bool = True) -> dict:
-    data = {
-        "id": info.get("id"),
-        "title": info.get("title"),
-        "uploader": info.get("uploader") or info.get("channel"),
-        "uploader_url": info.get("uploader_url"),
-        "duration": info.get("duration"),
-        "duration_string": info.get("duration_string"),
-        "view_count": info.get("view_count"),
-        "like_count": info.get("like_count"),
-        "dislike_count": info.get("dislike_count"),
-        "comment_count": info.get("comment_count"),
-        "upload_date": info.get("upload_date"),
-        "thumbnail": info.get("thumbnail"),
-        "thumbnail_url": info.get("thumbnail"),
-        "webpage_url": info.get("webpage_url"),
-        "ext": info.get("ext"),
-        "categories": info.get("categories") or [],
-        "tags": info.get("tags") or [],
-        "description": (info.get("description") or "")[:500],
-        "formats": normalize_formats(info) if include_formats else [],
+    for nfull, parent_css_url in nested[:MAX_ASSETS]:
+        if nfull in asset_map:
+            continue
+        parent_local = asset_map.get(parent_css_url, "")
+        parent_dir = os.path.dirname(parent_local)
+        fname = sanitize_filename(os.path.basename(urlparse(nfull).path) or "file")
+        local_path = f"{parent_dir}/{fname}" if parent_dir else fname
+        if local_path in asset_bytes:
+            base, ext = os.path.splitext(local_path)
+            local_path = f"{base}_n{len(asset_bytes)}{ext}"
+
+        content, derr = download_asset(nfull)
+        if derr or content is None:
+            continue
+        asset_map[nfull] = local_path
+        asset_bytes[local_path] = content
+
+    # ---------- 4. HTML rewrite ----------
+    for tag in soup.find_all(True):
+        for attr in ("src", "href", "poster", "data-src"):
+            val = tag.get(attr)
+            if not val or is_skippable(val):
+                continue
+            full = urljoin(url, val.strip())
+            if full in asset_map:
+                tag[attr] = asset_map[full]
+
+    # srcset rewrite
+    for tag in soup.find_all(srcset=True):
+        parts = []
+        for part in tag["srcset"].split(","):
+            segs = part.strip().split(" ")
+            if segs and segs[0]:
+                full = urljoin(url, segs[0])
+                if full in asset_map:
+                    segs[0] = asset_map[full]
+            parts.append(" ".join(segs))
+        tag["srcset"] = ", ".join(parts)
+
+    # ---------- 5. CSS rewrite ----------
+    for css_url, css_local in css_entries:
+        if css_local not in asset_bytes:
+            continue
+        try:
+            css_text = asset_bytes[css_local].decode("utf-8", errors="ignore")
+            rewritten = rewrite_css(css_text, css_url, asset_map)
+            asset_bytes[css_local] = rewritten.encode("utf-8")
+        except Exception:
+            continue
+
+    # ---------- 6. ZIP बनाओ ----------
+    zip_buffer = BytesIO()
+    with ZipFile(zip_buffer, "w", ZIP_DEFLATED) as zf:
+        zf.writestr("index.html", str(soup).encode("utf-8"))
+        for path, data in asset_bytes.items():
+            zf.writestr(path, data)
+    zip_buffer.seek(0)
+
+    meta = {
+        "url": url,
+        "assets_count": len(asset_bytes),
+        "failed_count": len(failed),
+        "failed": failed[:10],
     }
-    # pick best streams
-    formats = data["formats"]
-    if formats:
-        data["best_stream"] = formats[0]["url"]
-        hls = [f for f in formats if (f.get("protocol") or "").startswith("m3u8")]
-        data["hls_stream"] = hls[0]["url"] if hls else None
-        mp4 = [f for f in formats if f.get("ext") == "mp4"]
-        data["mp4_stream"] = mp4[0]["url"] if mp4 else None
-    return data
+    return zip_buffer, meta, None
 
 
+# ---------- Routes ----------
 @app.route("/", methods=["GET"])
 def home():
     return jsonify({
-        "service": "Video Downloader API",
+        "service": "WebPage Copier API",
         "status": "ok",
-        "endpoints": [
-            "GET /api/info?url=<video_url>",
-            "GET /api/formats?url=<video_url>",
-            "GET /api/download?url=<video_url>&format_id=<id>",
-            "GET /api/stream?url=<video_url>&format_id=<id>",
-            "POST /api/info  {url: ...}",
-        ],
-        "note": "Direct streams are returned; proxy download available via /api/download",
+        "endpoints": {
+            "GET /api/source?url=...": "सिर्फ HTML सोर्स (JSON में)",
+            "GET /api/zip?url=...": "पूरा पेज + assets ZIP में डाउनलोड",
+            "POST /api/copy": 'Body: {"url": "https://..."} → ZIP',
+        },
     })
 
 
-@app.route("/api/info", methods=["GET", "POST"])
-def api_info():
-    if request.method == "POST":
-        body = request.get_json(silent=True) or {}
-        url = (body.get("url") or "").strip()
-    else:
-        url = (request.args.get("url") or "").strip()
-
+@app.route("/api/source", methods=["GET"])
+def api_source():
+    url = request.args.get("url", "").strip()
     if not url:
         return jsonify({"success": False, "error": "missing_url"}), 400
-    if not _is_allowed(url):
-        return jsonify({"success": False, "error": "unsupported_host"}), 400
+    if not is_valid_url(url):
+        return jsonify({"success": False, "error": "invalid_url"}), 400
 
-    info, err = extract_info(url)
+    cached = SOURCE_CACHE.get(url)
+    if cached and (time.time() - cached[0]) < CACHE_TTL:
+        return jsonify({"success": True, "url": url, "cached": True, "html": cached[1]})
+
+    html, err = fetch_html(url)
     if err:
-        return jsonify({"success": False, "error": err}), 502
+        return jsonify({"success": False, "error": "fetch_failed", "detail": err}), 502
+    SOURCE_CACHE[url] = (time.time(), html)
+    return jsonify({"success": True, "url": url, "cached": False, "html": html})
 
-    return jsonify({"success": True, "data": summarize(info)})
 
-
-@app.route("/api/formats", methods=["GET"])
-def api_formats():
-    url = (request.args.get("url") or "").strip()
+@app.route("/api/zip", methods=["GET"])
+def api_zip():
+    url = request.args.get("url", "").strip()
     if not url:
         return jsonify({"success": False, "error": "missing_url"}), 400
-    if not _is_allowed(url):
-        return jsonify({"success": False, "error": "unsupported_host"}), 400
+    if not is_valid_url(url):
+        return jsonify({"success": False, "error": "invalid_url"}), 400
 
-    info, err = extract_info(url)
-    if err:
-        return jsonify({"success": False, "error": err}), 502
+    zip_buffer, _meta, err = build_zip(url)
+    if err or zip_buffer is None:
+        return jsonify({"success": False, "error": "zip_failed", "detail": err}), 502
 
-    return jsonify({
-        "success": True,
-        "title": info.get("title"),
-        "duration": info.get("duration"),
-        "formats": normalize_formats(info),
-    })
-
-
-def _pick_format(info: dict, fmt_id: Optional[str]) -> Optional[dict]:
-    formats = info.get("formats") or []
-    if not formats:
-        return None
-    if fmt_id:
-        for f in formats:
-            if str(f.get("format_id")) == str(fmt_id):
-                return f
-        return None
-    # default: best mp4 / best height
-    mp4s = [f for f in formats if f.get("ext") == "mp4" and f.get("url")]
-    pool = mp4s or [f for f in formats if f.get("url")]
-    pool.sort(key=lambda x: (x.get("height") or 0), reverse=True)
-    return pool[0] if pool else None
-
-
-def _stream_proxy(url: str, filename: str, range_header: Optional[str] = None):
-    headers = {"User-Agent": UA}
-    if range_header:
-        headers["Range"] = range_header
-
-    r = requests.get(url, headers=headers, stream=True, timeout=30)
-
-    def generate():
-        for chunk in r.iter_content(chunk_size=65536):
-            if chunk:
-                yield chunk
-
-    resp_headers = {
-        "Content-Type": r.headers.get("Content-Type", "application/octet-stream"),
-        "Content-Disposition": f'attachment; filename="{filename}"',
-        "Accept-Ranges": "bytes",
-    }
-    if r.headers.get("Content-Length"):
-        resp_headers["Content-Length"] = r.headers["Content-Length"]
-    if r.headers.get("Content-Range"):
-        resp_headers["Content-Range"] = r.headers["Content-Range"]
-
-    return Response(
-        stream_with_context(generate()),
-        status=r.status_code if r.status_code in (200, 206) else 502,
-        headers=resp_headers,
+    domain = urlparse(url).netloc.replace(":", "_") or "page"
+    return send_file(
+        zip_buffer,
+        mimetype="application/zip",
+        as_attachment=True,
+        download_name=f"{domain}.zip",
     )
 
 
-@app.route("/api/download", methods=["GET"])
-def api_download():
-    """Proxied download — streams bytes through this server."""
-    url = (request.args.get("url") or "").strip()
-    fmt_id = (request.args.get("format_id") or "").strip() or None
+@app.route("/api/copy", methods=["POST"])
+def api_copy():
+    body = request.get_json(silent=True) or {}
+    url = (body.get("url") or "").strip()
     if not url:
         return jsonify({"success": False, "error": "missing_url"}), 400
-    if not _is_allowed(url):
-        return jsonify({"success": False, "error": "unsupported_host"}), 400
+    if not is_valid_url(url):
+        return jsonify({"success": False, "error": "invalid_url"}), 400
 
-    info, err = extract_info(url)
-    if err:
-        return jsonify({"success": False, "error": err}), 502
+    zip_buffer, _meta, err = build_zip(url)
+    if err or zip_buffer is None:
+        return jsonify({"success": False, "error": "zip_failed", "detail": err}), 502
 
-    fmt = _pick_format(info, fmt_id)
-    if not fmt or not fmt.get("url"):
-        return jsonify({"success": False, "error": "no_stream_for_format"}), 404
-
-    safe_title = re.sub(r"[^\w\-]+", "_", (info.get("title") or "video"))[:80]
-    ext = fmt.get("ext") or "mp4"
-    filename = f"{safe_title}_{fmt.get('format_id') or 'best'}.{ext}"
-
-    return _stream_proxy(fmt["url"], filename, request.headers.get("Range"))
-
-
-@app.route("/api/stream", methods=["GET"])
-def api_stream():
-    """JSON with direct playable/downloadable stream URL (no proxy)."""
-    url = (request.args.get("url") or "").strip()
-    fmt_id = (request.args.get("format_id") or "").strip() or None
-    if not url:
-        return jsonify({"success": False, "error": "missing_url"}), 400
-    if not _is_allowed(url):
-        return jsonify({"success": False, "error": "unsupported_host"}), 400
-
-    info, err = extract_info(url)
-    if err:
-        return jsonify({"success": False, "error": err}), 502
-
-    fmt = _pick_format(info, fmt_id)
-    if not fmt or not fmt.get("url"):
-        return jsonify({"success": False, "error": "no_stream_for_format"}), 404
-
-    return jsonify({
-        "success": True,
-        "title": info.get("title"),
-        "format_id": fmt.get("format_id"),
-        "ext": fmt.get("ext"),
-        "quality": fmt.get("format_note") or fmt.get("resolution"),
-        "filesize": fmt.get("filesize") or fmt.get("filesize_approx"),
-        "url": fmt["url"],
-        "proxy_download": f"/api/download?url={requests.utils.quote(url, safe='')}"
-                          + (f"&format_id={fmt_id}" if fmt_id else ""),
-    })
+    domain = urlparse(url).netloc.replace(":", "_") or "page"
+    return send_file(
+        zip_buffer,
+        mimetype="application/zip",
+        as_attachment=True,
+        download_name=f"{domain}.zip",
+    )
 
 
 @app.errorhandler(404)
-def nf(_):
+def not_found(_):
     return jsonify({"success": False, "error": "endpoint_not_found"}), 404
 
 
 @app.errorhandler(500)
-def se(_):
+def server_error(_):
     return jsonify({"success": False, "error": "internal_server_error"}), 500
 
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=int(os.getenv("PORT", "5000")), debug=True)
+    app.run(host="0.0.0.0", port=int(os.getenv("PORT", 5000)), debug=True)
