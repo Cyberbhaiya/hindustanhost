@@ -1,7 +1,13 @@
 #!/usr/bin/env python3
 """
-SnapWC Downloader API — Vercel / Flask (pure JSON).
-Auto-OCR captcha solving via ddddocr. Falls back to manual captcha if OCR fails.
+Multi-source Video Downloader API — Vercel / Flask.
+
+Sources:
+  1) snapwc  — encrypted API + auto-OCR captcha (videos/audios/muxed/images/subtitles)
+  2) cobalt  — open-source multi-instance API (no captcha, 20+ platforms)
+  3) btch    — no-auth REST API (TikTok, IG, YT, Spotify, X, FB, Threads...)
+
+Default source=auto tries snapwc -> cobalt -> btch until one returns links.
 """
 
 import os
@@ -11,7 +17,7 @@ import time
 import zlib
 import re
 from typing import Optional, Dict, Tuple, List
-from urllib.parse import unquote_plus
+from urllib.parse import quote
 
 import requests
 from flask import Flask, request, jsonify
@@ -25,6 +31,7 @@ from Crypto.Util.Padding import pad, unpad
 app = Flask(__name__)
 CORS(app)
 
+# ─── SNAPWC CONFIG ───
 API_BASE = os.getenv("SNAPWC_API_BASE", "https://api.snapwc.com").rstrip("/")
 SITE_ORIGIN = "https://snapwc.com"
 
@@ -58,6 +65,42 @@ SESSION_TTL = 900
 _PK_CACHE: Dict[str, object] = {"keys": None, "ts": 0, "working": None}
 _OCR_STATE: Dict[str, object] = {"instance": None, "tried": False, "error": None}
 
+# ─── COBALT CONFIG ───
+COBALT_FALLBACK_INSTANCES = [
+    "https://bergung-api.hoffnungfuerdiezukunft.net",
+    "https://grapefruit.clxxped.lol",
+    "https://lime.clxxped.lol",
+    "https://apicobalt.girlskissing.top",
+    "https://nuko-c.meowing.de",
+    "https://api.cobalt.rpkiinval.id",
+    "https://cobalt-omega.canine.tools",
+    "https://cobalt.tame.gg",
+    "https://cobalt.3kh0.net",
+    "https://cobalt.cjs.nz",
+]
+_COBALT_CACHE: Dict[str, object] = {"list": [], "ts": 0}
+
+# ─── BTCH CONFIG ───
+BTCH_BASE = os.getenv("BTCH_BASE", "https://btch-downloader-api-green.vercel.app").rstrip("/")
+_BTCH_PLATFORMS = {
+    "tiktok": ["tiktok.com", "vm.tiktok.com", "vt.tiktok.com"],
+    "instagram": ["instagram.com", "instagr.am"],
+    "youtube": ["youtube.com", "youtu.be", "m.youtube.com"],
+    "spotify": ["spotify.com", "open.spotify.com"],
+    "pinterest": ["pinterest.com", "pin.it"],
+    "facebook": ["facebook.com", "fb.watch", "fb.com", "m.facebook.com"],
+    "twitter": ["twitter.com", "x.com", "t.co"],
+    "soundcloud": ["soundcloud.com"],
+    "capcut": ["capcut.com"],
+    "douyin": ["douyin.com"],
+    "snackvideo": ["snackvideo.com"],
+    "threads": ["threads.net"],
+    "kuaishou": ["kuaishou.com"],
+    "xiaohongshu": ["xiaohongshu.com", "xhslink.com"],
+    "google-drive": ["drive.google.com"],
+    "mediafire": ["mediafire.com"],
+}
+
 
 # ─────────────────────────────────────────────────────────
 #  OCR (ddddocr lazy-load)
@@ -82,10 +125,7 @@ def _solve_captcha_image(image_data_uri: str) -> Optional[str]:
     if ocr is None:
         return None
     try:
-        if image_data_uri.startswith("data:"):
-            b64 = image_data_uri.split(",", 1)[1]
-        else:
-            b64 = image_data_uri
+        b64 = image_data_uri.split(",", 1)[1] if image_data_uri.startswith("data:") else image_data_uri
         img_bytes = base64.b64decode(b64)
         result = ocr.classification(img_bytes)
         result = re.sub(r"[^a-zA-Z0-9]", "", str(result)).strip()
@@ -95,7 +135,7 @@ def _solve_captcha_image(image_data_uri: str) -> Optional[str]:
 
 
 # ─────────────────────────────────────────────────────────
-#  crypto helpers
+#  crypto helpers (SnapWC)
 # ─────────────────────────────────────────────────────────
 def _sha256_bytes(s: str) -> bytes:
     return SHA256.new(s.encode("utf-8")).digest()
@@ -116,13 +156,8 @@ def _encrypt_request(payload: dict, server_pub_pem: str, client_pub_pem: str) ->
     ct = AES.new(key, AES.MODE_CBC, iv).encrypt(pad(plaintext, AES.block_size))
     encrypted_data = base64.b64encode(iv + ct).decode("ascii")
     server_pub = RSA.import_key(server_pub_pem)
-    cipher_rsa = PKCS1_v1_5.new(server_pub)
-    encrypted_key = base64.b64encode(cipher_rsa.encrypt(t.encode("utf-8"))).decode("ascii")
-    return {
-        "encrypted_key": encrypted_key,
-        "encrypted_data": encrypted_data,
-        "client_public_key": client_pub_pem,
-    }
+    encrypted_key = base64.b64encode(PKCS1_v1_5.new(server_pub).encrypt(t.encode("utf-8"))).decode("ascii")
+    return {"encrypted_key": encrypted_key, "encrypted_data": encrypted_data, "client_public_key": client_pub_pem}
 
 
 def _decrypt_response(resp: dict, client_priv_pem: str) -> dict:
@@ -130,18 +165,13 @@ def _decrypt_response(resp: dict, client_priv_pem: str) -> dict:
     t_bytes = PKCS1_v1_5.new(priv).decrypt(base64.b64decode(resp["encrypted_key"]), None)
     if not t_bytes:
         raise ValueError("RSA decrypt failed")
-    t = t_bytes.decode("utf-8")
-    key = _sha256_bytes(t)
+    key = _sha256_bytes(t_bytes.decode("utf-8"))
     raw = base64.b64decode(resp["encrypted_data"])
     iv, ct = raw[:16], raw[16:]
     padded = AES.new(key, AES.MODE_CBC, iv).decrypt(ct)
-    plaintext = unpad(padded, AES.block_size)
-    return json.loads(plaintext.decode("utf-8"))
+    return json.loads(unpad(padded, AES.block_size).decode("utf-8"))
 
 
-# ─────────────────────────────────────────────────────────
-#  server public key management
-# ─────────────────────────────────────────────────────────
 def _wrap_pem(b64_blob: str) -> str:
     b64_blob = b64_blob.strip()
     if b64_blob.startswith("-----BEGIN"):
@@ -160,13 +190,10 @@ def _is_valid_pem(pem: str) -> bool:
 
 def _fetch_live_pubkey() -> Optional[str]:
     try:
-        r = requests.get(SITE_ORIGIN + "/",
-                         headers={"user-agent": UA, "accept": "text/html,*/*"},
-                         timeout=12)
+        r = requests.get(SITE_ORIGIN + "/", headers={"user-agent": UA, "accept": "text/html,*/*"}, timeout=12)
         if r.status_code != 200:
             return None
-        html = r.text or ""
-        for m in re.finditer(r"(MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA[A-Za-z0-9+/=]{300,})", html):
+        for m in re.finditer(r"(MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA[A-Za-z0-9+/=]{300,})", r.text or ""):
             pem = _wrap_pem(m.group(1))
             if _is_valid_pem(pem):
                 return pem
@@ -200,16 +227,12 @@ def _server_keys() -> List[str]:
     return keys
 
 
-# ─────────────────────────────────────────────────────────
-#  stateless session token
-# ─────────────────────────────────────────────────────────
 def _b64z(raw: bytes) -> str:
     return base64.urlsafe_b64encode(zlib.compress(raw)).decode("ascii").rstrip("=")
 
 
 def _unb64z(s: str) -> bytes:
-    padn = "=" * (-len(s) % 4)
-    return zlib.decompress(base64.urlsafe_b64decode(s + padn))
+    return zlib.decompress(base64.urlsafe_b64decode(s + "=" * (-len(s) % 4)))
 
 
 def _encode_state(cookies: list, url: str, captcha_token: str) -> str:
@@ -241,16 +264,13 @@ class SnapWCClient:
         if cookies:
             for ck in cookies:
                 try:
-                    self.session.cookies.set(
-                        ck.get("name", ""), ck.get("value", ""),
-                        domain=ck.get("domain") or None, path=ck.get("path") or "/",
-                    )
+                    self.session.cookies.set(ck.get("name", ""), ck.get("value", ""),
+                                             domain=ck.get("domain") or None, path=ck.get("path") or "/")
                 except Exception:
                     pass
 
     def cookies_list(self) -> list:
-        return [{"name": c.name, "value": c.value, "domain": c.domain, "path": c.path}
-                for c in self.session.cookies]
+        return [{"name": c.name, "value": c.value, "domain": c.domain, "path": c.path} for c in self.session.cookies]
 
     def _post(self, path: str, body: Optional[dict] = None, timeout: int = 30) -> requests.Response:
         return self.session.post(f"{API_BASE}{path}", json=body or {}, timeout=timeout)
@@ -275,8 +295,7 @@ class SnapWCClient:
 
     def captcha_verify(self, token: str, code: str, url: str) -> dict:
         r = self._post("/api/captcha/verify", {
-            "captcha_token": token, "captcha_code": code,
-            "token": token, "code": code,
+            "captcha_token": token, "captcha_code": code, "token": token, "code": code,
             "scenario": "parser", "data": {"url": url},
         })
         r.raise_for_status()
@@ -302,9 +321,7 @@ class SnapWCClient:
                 continue
             if isinstance(data, dict):
                 low = json.dumps(data).lower()
-                if data.get("captcha_required") or (
-                    data.get("status") is False and "captcha" in low
-                ):
+                if data.get("captcha_required") or (data.get("status") is False and "captcha" in low):
                     raise SnapWCError("captcha_required")
             payload = data
             if isinstance(data, dict) and isinstance(data.get("data"), dict) and "encrypted_key" in data["data"]:
@@ -323,7 +340,7 @@ class SnapWCClient:
 
 
 # ─────────────────────────────────────────────────────────
-#  response helpers
+#  SnapWC helpers
 # ─────────────────────────────────────────────────────────
 def _truthy(v) -> bool:
     if v is True:
@@ -355,8 +372,6 @@ def _detect_mime(b64_str: str) -> str:
             return "image/jpeg"
         if head[:4] == b"GIF8":
             return "image/gif"
-        if head[:2] == b"BM":
-            return "image/bmp"
     except Exception:
         pass
     return "image/png"
@@ -371,8 +386,7 @@ def _extract_captcha(gen: dict) -> Tuple[Optional[str], Optional[str]]:
     token = (d.get("token") or d.get("captcha_token") or d.get("captchaToken")
              or gen.get("captcha_token") or d.get("key"))
     if image and not str(image).startswith("data:"):
-        mime = _detect_mime(str(image))
-        image = f"data:{mime};base64,{image}"
+        image = f"data:{_detect_mime(str(image))};base64,{image}"
     return image, (str(token) if token else None)
 
 
@@ -448,59 +462,368 @@ def normalize_result(raw: dict) -> dict:
     return out
 
 
-# ─────────────────────────────────────────────────────────
-#  auto-OCR captcha flow
-# ─────────────────────────────────────────────────────────
 def _try_auto_captcha_parse(client: SnapWCClient, url: str, max_attempts: int = 2):
-    """
-    Generate captcha → OCR → verify → parse.
-    Returns: (raw_parsed, error_msg, manual_captcha_tuple_or_None)
-    """
-    last_manual = None  # (image, token)
-
-    for attempt in range(max_attempts):
+    last_manual = None
+    for _ in range(max_attempts):
         try:
             gen = client.captcha_generate()
         except Exception as e:
             return None, f"captcha generate failed: {e}", last_manual
-
         image, token = _extract_captcha(gen)
         if not image or not token:
             return None, "captcha response malformed", None
-
         last_manual = (image, token)
         code = _solve_captcha_image(image)
-
         if not code:
             return None, "ocr_failed", last_manual
-
         try:
             vres = client.captcha_verify(token, code, url)
             verify_ok = not (isinstance(vres, dict) and (vres.get("status") is False or vres.get("success") is False))
         except Exception:
             verify_ok = False
-
         if not verify_ok:
-            # wrong captcha (OCR misread) → retry with fresh captcha
             continue
-
-        # verified — try parse
         try:
             raw = client.parse_encrypted(url)
             return raw, None, None
         except SnapWCError as e:
             if str(e) == "captcha_required":
-                # captcha required again mid-parse → retry
                 continue
             return None, str(e), last_manual
         except Exception as e:
             return None, f"{type(e).__name__}: {e}", last_manual
-
     return None, "captcha_failed", last_manual
 
 
 # ─────────────────────────────────────────────────────────
-#  GET URL extraction (fix for ?si=... truncation)
+#  NEW SOURCE 1: COBALT (multi-instance, no captcha)
+# ─────────────────────────────────────────────────────────
+def _cobalt_instances() -> List[str]:
+    now = time.time()
+    if _COBALT_CACHE["list"] and now - _COBALT_CACHE["ts"] < 600:
+        return list(_COBALT_CACHE["list"])
+    instances: List[str] = []
+    try:
+        r = requests.get("https://cobalt.directory/api/working?type=api",
+                         headers={"accept": "application/json", "user-agent": UA}, timeout=10)
+        if r.status_code == 200:
+            data = r.json()
+            items = data if isinstance(data, list) else (data.get("instances") if isinstance(data, dict) else [])
+            for item in items or []:
+                api = None
+                if isinstance(item, str):
+                    api = item
+                elif isinstance(item, dict):
+                    api = item.get("api") or item.get("url")
+                if isinstance(api, str) and api.startswith("http"):
+                    api = api.rstrip("/")
+                    if api not in instances:
+                        instances.append(api)
+    except Exception:
+        pass
+    for fb in COBALT_FALLBACK_INSTANCES:
+        if fb not in instances:
+            instances.append(fb)
+    _COBALT_CACHE["list"] = instances
+    _COBALT_CACHE["ts"] = now
+    return instances
+
+
+def _cobalt_call_instance(instance: str, url: str) -> Optional[dict]:
+    headers = {
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+        "User-Agent": UA,
+    }
+    attempts = [
+        (f"{instance}/", {
+            "url": url,
+            "videoQuality": "max",
+            "downloadMode": "auto",
+            "audioFormat": "best",
+            "filenameStyle": "basic",
+        }),
+        (f"{instance}/api/json", {
+            "url": url,
+            "vQuality": "max",
+            "aFormat": "best",
+            "isAudioOnly": False,
+        }),
+    ]
+    for endpoint, body in attempts:
+        try:
+            r = requests.post(endpoint, json=body, headers=headers, timeout=25)
+        except requests.RequestException:
+            continue
+        if r.status_code not in (200, 400, 429):
+            continue
+        try:
+            data = r.json()
+        except Exception:
+            continue
+        if not isinstance(data, dict):
+            continue
+        st = data.get("status")
+        if st in ("tunnel", "redirect", "stream", "success", "picker"):
+            return data
+        if st == "error":
+            # rate-limit / auth / unsupported — skip this instance
+            return {"status": "error", "error": data.get("error") or data.get("text")}
+    return None
+
+
+def _normalize_cobalt(data: dict, url: str) -> Optional[dict]:
+    if not isinstance(data, dict) or data.get("status") == "error":
+        return None
+    status = data.get("status")
+    out = {
+        "title": data.get("title"),
+        "cover": data.get("thumbnail") or data.get("cover"),
+        "videos": [], "audios": [], "muxed": [], "images": [], "subtitles": [],
+        "source": "cobalt",
+    }
+    if status in ("tunnel", "redirect", "stream", "success"):
+        u = data.get("url") or data.get("audio")
+        if u:
+            out["muxed"].append({"url": u, "quality": "best", "label": "best"})
+    if status == "picker":
+        picker = data.get("picker") or []
+        if isinstance(picker, list):
+            for item in picker:
+                if not isinstance(item, dict):
+                    continue
+                iu = item.get("url")
+                if not iu:
+                    continue
+                t = str(item.get("type") or "").lower()
+                it = {
+                    "url": iu,
+                    "quality": str(item.get("quality") or item.get("label") or ""),
+                    "label": str(item.get("label") or item.get("type") or ""),
+                    "thumb": item.get("thumb"),
+                }
+                if t == "video" or "video" in t:
+                    out["videos"].append(it)
+                elif t == "audio" or "audio" in t:
+                    out["audios"].append(it)
+                elif t == "image" or "image" in t or "photo" in t:
+                    out["images"].append(it)
+                else:
+                    out["videos"].append(it)
+    if not (out["muxed"] or out["videos"] or out["audios"] or out["images"]):
+        return None
+    out["best_muxed"] = out["muxed"][0]["url"] if out["muxed"] else None
+    out["best_video"] = out["videos"][0]["url"] if out["videos"] else None
+    out["best_audio"] = out["audios"][0]["url"] if out["audios"] else None
+    out["best_image"] = out["images"][0]["url"] if out["images"] else None
+    return out
+
+
+def fetch_cobalt(url: str, max_instances: int = 6) -> Tuple[Optional[dict], Optional[str]]:
+    instances = _cobalt_instances()
+    last_err = None
+    for inst in instances[:max_instances]:
+        data = _cobalt_call_instance(inst, url)
+        if data is None:
+            last_err = f"{inst}: no response"
+            continue
+        if data.get("status") == "error":
+            last_err = f"{inst}: error {str(data.get('error'))[:120]}"
+            continue
+        norm = _normalize_cobalt(data, url)
+        if norm:
+            return norm, None
+        last_err = f"{inst}: empty result"
+    return None, f"cobalt failed: {last_err}"
+
+
+# ─────────────────────────────────────────────────────────
+#  NEW SOURCE 2: BTCH-DOWNLOADER (no-auth REST, 16 platforms)
+# ─────────────────────────────────────────────────────────
+def _detect_btch_platform(url: str) -> Optional[str]:
+    host = re.sub(r"^https?://", "", url.lower()).split("/")[0].split(":")[0]
+    for plat, domains in _BTCH_PLATFORMS.items():
+        for d in domains:
+            if host == d or host.endswith("." + d):
+                return plat
+    return None
+
+
+def _deep_collect_media(obj, out: dict, depth: int = 0):
+    if depth > 9:
+        return
+    if isinstance(obj, dict):
+        u = (obj.get("url") or obj.get("download_url") or obj.get("downloadUrl")
+             or obj.get("link") or obj.get("src"))
+        if isinstance(u, str) and u.startswith("http"):
+            label = str(obj.get("quality") or obj.get("label") or obj.get("type")
+                        or obj.get("format") or obj.get("resolution") or "")
+            ext = ""
+            m = re.search(r"\.(mp4|webm|m4a|mp3|jpg|jpeg|png|webp)(\?|$)", u.lower())
+            if m:
+                ext = m.group(1)
+            kind_hint = str(obj.get("type") or obj.get("kind") or obj.get("mime") or "").lower()
+            item = {
+                "url": u,
+                "quality": label,
+                "label": str(obj.get("label") or label),
+                "ext": str(obj.get("ext") or ext or ""),
+                "size": obj.get("size") or obj.get("filesize") or "",
+                "thumb": obj.get("thumb") or obj.get("thumbnail"),
+            }
+            if "audio" in kind_hint or ext in ("mp3", "m4a"):
+                out["audios"].append(item)
+            elif ext in ("jpg", "jpeg", "png", "webp") or "image" in kind_hint:
+                out["images"].append(item)
+            else:
+                out["videos"].append(item)
+        for v in obj.values():
+            _deep_collect_media(v, out, depth + 1)
+    elif isinstance(obj, list):
+        for v in obj:
+            _deep_collect_media(v, out, depth + 1)
+
+
+def _dedupe_items(items: list) -> list:
+    seen = set()
+    out = []
+    for it in items:
+        u = it.get("url")
+        if u and u not in seen:
+            seen.add(u)
+            out.append(it)
+    return out
+
+
+def fetch_btch(url: str) -> Tuple[Optional[dict], Optional[str]]:
+    platform = _detect_btch_platform(url)
+    if not platform:
+        return None, "btch: platform not supported"
+
+    endpoint = f"{BTCH_BASE}/api/download/{platform}"
+    headers = {"accept": "application/json", "user-agent": UA}
+    try:
+        r = requests.get(endpoint, params={"url": url}, headers=headers, timeout=25)
+    except requests.RequestException as e:
+        return None, f"btch: {e}"
+
+    if r.status_code != 200:
+        return None, f"btch: HTTP {r.status_code}"
+
+    try:
+        data = r.json()
+    except Exception:
+        return None, "btch: non-JSON"
+
+    out = {"title": None, "cover": None, "videos": [], "audios": [], "muxed": [],
+           "images": [], "subtitles": [], "source": "btch"}
+    # find title if present at top level
+    if isinstance(data, dict):
+        out["title"] = data.get("title") or data.get("caption") or data.get("description")
+        out["cover"] = data.get("thumbnail") or data.get("cover") or data.get("thumb")
+    _deep_collect_media(data, out)
+
+    out["videos"] = _dedupe_items(out["videos"])
+    out["audios"] = _dedupe_items(out["audios"])
+    out["images"] = _dedupe_items(out["images"])
+
+    if not (out["videos"] or out["audios"] or out["images"]):
+        return None, "btch: no media found"
+
+    out["best_video"] = out["videos"][0]["url"] if out["videos"] else None
+    out["best_audio"] = out["audios"][0]["url"] if out["audios"] else None
+    out["best_muxed"] = out["videos"][0]["url"] if out["videos"] else None
+    out["best_image"] = out["images"][0]["url"] if out["images"] else None
+    return out, None
+
+
+# ─────────────────────────────────────────────────────────
+#  unified dispatcher
+# ─────────────────────────────────────────────────────────
+def download_unified(url: str, source: str = "auto") -> Tuple[Optional[dict], Optional[str], Optional[dict]]:
+    """
+    Returns: (normalized_result, error_string, captcha_manual_dict)
+    captcha_manual_dict is set only when source=snapwc and OCR failed (manual solve needed).
+    """
+    source = (source or "auto").strip().lower()
+
+    if source in ("auto", "snapwc"):
+        # SnapWC full flow (visitor init -> captcha check -> auto OCR / manual)
+        client = SnapWCClient()
+        try:
+            client.visitor_init()
+        except Exception as e:
+            if source == "snapwc":
+                return None, f"snapwc: visitor init failed: {e}", None
+        else:
+            need_captcha = False
+            try:
+                req = client.captcha_is_required(url)
+                need_captcha = _captcha_required(req)
+            except Exception:
+                need_captcha = False
+
+            if not need_captcha:
+                try:
+                    raw = client.parse_encrypted(url)
+                    res = normalize_result(raw)
+                    res["source"] = "snapwc"
+                    return res, None, None
+                except SnapWCError as e:
+                    if str(e) == "captcha_required":
+                        need_captcha = True
+                    elif source == "snapwc":
+                        return None, f"snapwc: {e}", None
+                except Exception as e:
+                    if source == "snapwc":
+                        return None, f"snapwc: {e}", None
+
+            if need_captcha:
+                raw, err, manual = _try_auto_captcha_parse(client, url, max_attempts=2)
+                if raw is not None:
+                    res = normalize_result(raw)
+                    res["source"] = "snapwc"
+                    res["captcha_auto_solved"] = True
+                    return res, None, None
+                if manual:
+                    image, token = manual
+                    manual_payload = {
+                        "success": False,
+                        "captcha_required": True,
+                        "source": "snapwc",
+                        "session_token": _encode_state(client.cookies_list(), url, token),
+                        "captcha_token": token,
+                        "captcha_image": image,
+                        "error": err or "ocr_failed",
+                        "hint": "SnapWC OCR failed — solve manually and resend url + session_token + captcha_token + captcha_code, OR use ?source=cobalt / auto without snapwc.",
+                    }
+                    if source == "snapwc":
+                        return None, err or "captcha_failed", manual_payload
+                    # auto mode: fall through to cobalt instead of forcing captcha
+                # if auto, continue below to cobalt
+
+        if source == "snapwc":
+            return None, "snapwc: unavailable", None
+
+    if source in ("auto", "cobalt"):
+        norm, err = fetch_cobalt(url)
+        if norm:
+            return norm, None, None
+        if source == "cobalt":
+            return None, err or "cobalt failed", None
+
+    if source in ("auto", "btch"):
+        norm, err = fetch_btch(url)
+        if norm:
+            return norm, None, None
+        if source == "btch":
+            return None, err or "btch failed", None
+
+    return None, "all sources failed", None
+
+
+# ─────────────────────────────────────────────────────────
+#  URL extraction (fix for ?si=... truncation)
 # ─────────────────────────────────────────────────────────
 _KNOWN_SPLIT_PARAMS = (
     "si", "v", "list", "feature", "t", "ab_channel", "pp",
@@ -509,42 +832,20 @@ _KNOWN_SPLIT_PARAMS = (
 
 
 def _extract_url_from_get() -> str:
-    """
-    Handle URLs with embedded query params that Flask splits into separate args.
-    e.g. ?url=https://youtube.com/shorts/abc?si=xyz
-         Flask sees: url='https://youtube.com/shorts/abc', si='xyz'
-    We reconstruct to: https://youtube.com/shorts/abc?si=xyz
-    """
     url = (request.args.get("url") or "").strip()
     if not url:
         return ""
-
-    # If URL already has "?", assume it was properly encoded
     if "?" in url:
         return url
-
-    # Try reconstruction using known split params in original order
     raw_qs = request.query_string.decode("utf-8", errors="ignore")
-    # Find "url=" position, take everything after
     idx = raw_qs.find("url=")
     if idx < 0:
         return url
-
     tail = raw_qs[idx + 4:]
-    # Split by & and check for known URL params
     parts = tail.split("&")
-    url_part = parts[0] if parts else ""
-    extra = []
-    for p in parts[1:]:
-        k = p.split("=", 1)[0]
-        if k in _KNOWN_SPLIT_PARAMS:
-            extra.append(p)
-
+    extra = [p for p in parts[1:] if p.split("=", 1)[0] in _KNOWN_SPLIT_PARAMS]
     if extra:
-        # URL might have been truncated at "?" — append restored query
-        reconstructed = url + "?" + "&".join(extra)
-        return reconstructed
-
+        return url + "?" + "&".join(extra)
     return url
 
 
@@ -554,18 +855,46 @@ def _extract_url_from_get() -> str:
 @app.route("/", methods=["GET"])
 def home():
     return jsonify({
-        "service": "SnapWC Downloader API",
+        "service": "Multi-Source Video Downloader API",
         "status": "ok",
+        "sources": ["snapwc", "cobalt", "btch"],
+        "default": "auto (snapwc -> cobalt -> btch)",
         "supports": ["videos", "audios", "muxed", "images", "subtitles"],
         "ocr_available": _get_ocr() is not None,
         "ocr_error": _OCR_STATE.get("error"),
         "endpoints": [
-            "POST /api/download  body: {url, [session_token, captcha_token, captcha_code]}",
-            "GET  /api/download?url=<video-url>",
+            "POST /api/download  body: {url, [source: auto|snapwc|cobalt|btch, session_token, captcha_token, captcha_code]}",
+            "GET  /api/download?url=<video-url>[&source=auto|cobalt|btch]",
+            "GET  /api/sources",
             "GET  /api/captcha-debug?url=<url>",
             "GET  /health",
         ],
         "captcha_session_ttl": SESSION_TTL,
+    })
+
+
+@app.route("/api/sources", methods=["GET"])
+def api_sources():
+    return jsonify({
+        "success": True,
+        "sources": {
+            "snapwc": {
+                "description": "Encrypted API + auto-OCR captcha",
+                "supports": ["videos", "audios", "muxed", "images", "subtitles"],
+                "captcha": "auto (ddddocr) + manual fallback",
+                "ocr_available": _get_ocr() is not None,
+            },
+            "cobalt": {
+                "description": "Open-source multi-instance API (no captcha)",
+                "instances_count": len(_cobalt_instances()),
+                "supports": ["tunnel/redirect links", "picker (multi-media)"],
+            },
+            "btch": {
+                "description": "No-auth REST wrapper for 16 platforms",
+                "platforms": sorted(list(_BTCH_PLATFORMS.keys())),
+                "base": BTCH_BASE,
+            },
+        },
     })
 
 
@@ -581,7 +910,6 @@ def health():
 
 @app.route("/api/captcha-debug", methods=["GET"])
 def api_captcha_debug():
-    """Debug endpoint: generate a captcha, OCR it, return both."""
     client = SnapWCClient()
     try:
         client.visitor_init()
@@ -607,29 +935,26 @@ def api_captcha_debug():
 def api_download():
     if request.method == "GET":
         url = _extract_url_from_get()
+        source = (request.args.get("source") or "auto").strip().lower()
         session_token = request.args.get("session_token")
         captcha_token = request.args.get("captcha_token")
         captcha_code = request.args.get("captcha_code")
-        auto_ocr = request.args.get("auto_captcha", "1") != "0"
     else:
         body = request.get_json(silent=True) or {}
         url = (body.get("url") or "").strip()
+        source = (body.get("source") or "auto").strip().lower()
         session_token = body.get("session_token")
         captcha_token = body.get("captcha_token")
         captcha_code = body.get("captcha_code")
-        auto_ocr = body.get("auto_captcha", True)
 
     if not url:
         return jsonify({"success": False, "error": "url required"}), 400
 
-    # ─── continue manual captcha flow ───
+    # ─── manual captcha continuation (snapwc only) ───
     if session_token:
         state = _decode_state(session_token)
         if not state:
-            return jsonify({
-                "success": False, "captcha_required": True,
-                "error": "session expired — start again",
-            }), 400
+            return jsonify({"success": False, "captcha_required": True, "error": "session expired — start again"}), 400
 
         client = SnapWCClient(cookies=state.get("cookies"))
         url = state.get("url") or url
@@ -638,8 +963,7 @@ def api_download():
         if not captcha_code:
             return jsonify({
                 "success": False, "captcha_required": True,
-                "session_token": session_token,
-                "captcha_token": cap_token,
+                "session_token": session_token, "captcha_token": cap_token,
                 "error": "captcha_code required",
             }), 400
 
@@ -647,7 +971,6 @@ def api_download():
             vres = client.captcha_verify(cap_token, captcha_code, url)
             ok = not (isinstance(vres, dict) and (vres.get("status") is False or vres.get("success") is False))
         except Exception as ve:
-            ok = False
             return jsonify({
                 "success": False, "captcha_required": True,
                 "session_token": _encode_state(client.cookies_list(), url, cap_token),
@@ -656,102 +979,42 @@ def api_download():
             }), 502
 
         if not ok:
-            # wrong code — generate fresh captcha and return
             try:
                 gen = client.captcha_generate()
                 image, new_token = _extract_captcha(gen)
                 return jsonify({
                     "success": False, "captcha_required": True,
                     "session_token": _encode_state(client.cookies_list(), url, new_token),
-                    "captcha_token": new_token,
-                    "captcha_image": image,
+                    "captcha_token": new_token, "captcha_image": image,
                     "error": "invalid captcha — solve new one",
                 }), 400
             except Exception:
                 return jsonify({
                     "success": False, "captcha_required": True,
                     "session_token": _encode_state(client.cookies_list(), url, cap_token),
-                    "captcha_token": cap_token,
-                    "error": "invalid captcha",
+                    "captcha_token": cap_token, "error": "invalid captcha",
                 }), 400
 
-        # verified — parse
         try:
             raw = client.parse_encrypted(url)
-            return jsonify({"success": True, **normalize_result(raw)})
+            res = normalize_result(raw)
+            res["source"] = "snapwc"
+            return jsonify({"success": True, **res})
         except SnapWCError as e:
             return jsonify({"success": False, "error": str(e)}), 502
         except Exception as e:
             return jsonify({"success": False, "error": f"{type(e).__name__}: {e}"}), 500
 
-    # ─── fresh flow ───
-    client = SnapWCClient()
+    # ─── unified dispatcher ───
+    result, err, manual = download_unified(url, source=source)
 
-    try:
-        client.visitor_init()
-    except Exception as e:
-        return jsonify({"success": False, "error": f"visitor init failed: {e}"}), 502
+    if result is not None:
+        return jsonify({"success": True, **result})
 
-    try:
-        req = client.captcha_is_required(url)
-    except Exception as e:
-        return jsonify({"success": False, "error": f"captcha check failed: {e}"}), 502
+    if manual is not None:
+        return jsonify(manual), 400
 
-    need_captcha = _captcha_required(req)
-
-    if not need_captcha:
-        # try direct parse
-        try:
-            raw = client.parse_encrypted(url)
-            return jsonify({"success": True, **normalize_result(raw)})
-        except SnapWCError as e:
-            if str(e) != "captcha_required":
-                return jsonify({"success": False, "error": str(e)}), 502
-            need_captcha = True
-        except Exception as e:
-            return jsonify({"success": False, "error": f"{type(e).__name__}: {e}"}), 500
-
-    if need_captcha:
-        # Try auto-OCR first
-        if auto_ocr:
-            raw, err, manual = _try_auto_captcha_parse(client, url, max_attempts=2)
-            if raw is not None:
-                return jsonify({"success": True, "captcha_auto_solved": True, **normalize_result(raw)})
-
-            # OCR failed — return captcha for manual solve
-            if manual:
-                image, token = manual
-                return jsonify({
-                    "success": False,
-                    "captcha_required": True,
-                    "session_token": _encode_state(client.cookies_list(), url, token),
-                    "captcha_token": token,
-                    "captcha_image": image,
-                    "error": err or "ocr_failed",
-                    "hint": "Auto OCR failed — solve manually and resend url + session_token + captcha_token + captcha_code.",
-                })
-            return jsonify({"success": False, "error": err or "captcha_failed"}), 502
-
-        # Auto-OCR disabled — generate captcha for manual solve
-        try:
-            gen = client.captcha_generate()
-        except Exception as e:
-            return jsonify({"success": False, "error": f"captcha generate failed: {e}"}), 502
-        image, token = _extract_captcha(gen)
-        if not image or not token:
-            return jsonify({
-                "success": False, "error": "captcha response malformed",
-            }), 502
-        return jsonify({
-            "success": False,
-            "captcha_required": True,
-            "session_token": _encode_state(client.cookies_list(), url, token),
-            "captcha_token": token,
-            "captcha_image": image,
-            "hint": "Solve captcha and resend url + session_token + captcha_token + captcha_code.",
-        })
-
-    return jsonify({"success": False, "error": "unreachable"}), 500
+    return jsonify({"success": False, "error": err or "failed", "source": source}), 502
 
 
 @app.errorhandler(404)
