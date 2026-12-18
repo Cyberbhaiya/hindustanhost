@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 SnapWC Downloader API — Vercel / Flask (pure JSON).
-Uses pycryptodome (reliable wheel on Vercel) for RSA-1024 + AES-CBC.
+Auto-OCR captcha solving via ddddocr. Falls back to manual captcha if OCR fails.
 """
 
 import os
@@ -11,6 +11,7 @@ import time
 import zlib
 import re
 from typing import Optional, Dict, Tuple, List
+from urllib.parse import unquote_plus
 
 import requests
 from flask import Flask, request, jsonify
@@ -55,10 +56,46 @@ DEFAULT_HEADERS = {
 
 SESSION_TTL = 900
 _PK_CACHE: Dict[str, object] = {"keys": None, "ts": 0, "working": None}
+_OCR_STATE: Dict[str, object] = {"instance": None, "tried": False, "error": None}
 
 
 # ─────────────────────────────────────────────────────────
-#  crypto helpers (pycryptodome)
+#  OCR (ddddocr lazy-load)
+# ─────────────────────────────────────────────────────────
+def _get_ocr():
+    if _OCR_STATE["instance"] is not None:
+        return _OCR_STATE["instance"]
+    if _OCR_STATE["tried"]:
+        return None
+    _OCR_STATE["tried"] = True
+    try:
+        import ddddocr
+        _OCR_STATE["instance"] = ddddocr.DdddOcr(show_ad=False)
+        return _OCR_STATE["instance"]
+    except Exception as e:
+        _OCR_STATE["error"] = f"{type(e).__name__}: {e}"
+        return None
+
+
+def _solve_captcha_image(image_data_uri: str) -> Optional[str]:
+    ocr = _get_ocr()
+    if ocr is None:
+        return None
+    try:
+        if image_data_uri.startswith("data:"):
+            b64 = image_data_uri.split(",", 1)[1]
+        else:
+            b64 = image_data_uri
+        img_bytes = base64.b64decode(b64)
+        result = ocr.classification(img_bytes)
+        result = re.sub(r"[^a-zA-Z0-9]", "", str(result)).strip()
+        return result or None
+    except Exception:
+        return None
+
+
+# ─────────────────────────────────────────────────────────
+#  crypto helpers
 # ─────────────────────────────────────────────────────────
 def _sha256_bytes(s: str) -> bytes:
     return SHA256.new(s.encode("utf-8")).digest()
@@ -75,15 +112,12 @@ def _encrypt_request(payload: dict, server_pub_pem: str, client_pub_pem: str) ->
     t = os.urandom(16).hex()
     key = _sha256_bytes(t)
     iv = os.urandom(16)
-
     plaintext = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     ct = AES.new(key, AES.MODE_CBC, iv).encrypt(pad(plaintext, AES.block_size))
     encrypted_data = base64.b64encode(iv + ct).decode("ascii")
-
     server_pub = RSA.import_key(server_pub_pem)
     cipher_rsa = PKCS1_v1_5.new(server_pub)
     encrypted_key = base64.b64encode(cipher_rsa.encrypt(t.encode("utf-8"))).decode("ascii")
-
     return {
         "encrypted_key": encrypted_key,
         "encrypted_data": encrypted_data,
@@ -93,15 +127,11 @@ def _encrypt_request(payload: dict, server_pub_pem: str, client_pub_pem: str) ->
 
 def _decrypt_response(resp: dict, client_priv_pem: str) -> dict:
     priv = RSA.import_key(client_priv_pem)
-    sentinel = None
-    t_bytes = PKCS1_v1_5.new(priv).decrypt(
-        base64.b64decode(resp["encrypted_key"]), sentinel
-    )
+    t_bytes = PKCS1_v1_5.new(priv).decrypt(base64.b64decode(resp["encrypted_key"]), None)
     if not t_bytes:
         raise ValueError("RSA decrypt failed")
     t = t_bytes.decode("utf-8")
     key = _sha256_bytes(t)
-
     raw = base64.b64decode(resp["encrypted_data"])
     iv, ct = raw[:16], raw[16:]
     padded = AES.new(key, AES.MODE_CBC, iv).decrypt(ct)
@@ -110,7 +140,7 @@ def _decrypt_response(resp: dict, client_priv_pem: str) -> dict:
 
 
 # ─────────────────────────────────────────────────────────
-#  server public key management (rotation-proof)
+#  server public key management
 # ─────────────────────────────────────────────────────────
 def _wrap_pem(b64_blob: str) -> str:
     b64_blob = b64_blob.strip()
@@ -163,7 +193,6 @@ def _server_keys() -> List[str]:
             keys.append(live)
         _PK_CACHE["keys"] = keys
         _PK_CACHE["ts"] = now
-
     working = _PK_CACHE.get("working")
     if working and working in keys:
         keys.remove(working)
@@ -240,12 +269,12 @@ class SnapWCClient:
         return r.json()
 
     def captcha_generate(self) -> dict:
-        r = self._post("/api.captcha/generate", {})
+        r = self._post("/api/captcha/generate", {})
         r.raise_for_status()
         return r.json()
 
     def captcha_verify(self, token: str, code: str, url: str) -> dict:
-        r = self._post("/api.captcha/verify", {
+        r = self._post("/api/captcha/verify", {
             "captcha_token": token, "captcha_code": code,
             "token": token, "code": code,
             "scenario": "parser", "data": {"url": url},
@@ -262,32 +291,27 @@ class SnapWCClient:
             except Exception as e:
                 last_err = e
                 continue
-
             r = self._post("/api.parser/parse", enc_body, timeout=60)
             if r.status_code != 200:
                 last_err = SnapWCError(f"parse HTTP {r.status_code}: {r.text[:200]}")
                 continue
-
             try:
                 data = r.json()
             except Exception:
                 last_err = SnapWCError("parse non-JSON")
                 continue
-
             if isinstance(data, dict):
                 low = json.dumps(data).lower()
                 if data.get("captcha_required") or (
                     data.get("status") is False and "captcha" in low
                 ):
                     raise SnapWCError("captcha_required")
-
             payload = data
             if isinstance(data, dict) and isinstance(data.get("data"), dict) and "encrypted_key" in data["data"]:
                 payload = data["data"]
             if not (isinstance(payload, dict) and "encrypted_key" in payload and "encrypted_data" in payload):
                 last_err = SnapWCError(f"unexpected parse response: {str(data)[:200]}")
                 continue
-
             try:
                 out = _decrypt_response(payload, priv_pem)
                 _PK_CACHE["working"] = key
@@ -295,7 +319,6 @@ class SnapWCClient:
             except Exception as e:
                 last_err = e
                 continue
-
         raise SnapWCError(f"parse failed: {last_err}")
 
 
@@ -323,6 +346,22 @@ def _captcha_required(resp: dict) -> bool:
     return False
 
 
+def _detect_mime(b64_str: str) -> str:
+    try:
+        head = base64.b64decode(b64_str[:80])
+        if head[:4] == b"\x89PNG":
+            return "image/png"
+        if head[:2] == b"\xff\xd8":
+            return "image/jpeg"
+        if head[:4] == b"GIF8":
+            return "image/gif"
+        if head[:2] == b"BM":
+            return "image/bmp"
+    except Exception:
+        pass
+    return "image/png"
+
+
 def _extract_captcha(gen: dict) -> Tuple[Optional[str], Optional[str]]:
     if not isinstance(gen, dict):
         return None, None
@@ -332,7 +371,8 @@ def _extract_captcha(gen: dict) -> Tuple[Optional[str], Optional[str]]:
     token = (d.get("token") or d.get("captcha_token") or d.get("captchaToken")
              or gen.get("captcha_token") or d.get("key"))
     if image and not str(image).startswith("data:"):
-        image = f"data:image/jpeg;base64,{image}"
+        mime = _detect_mime(str(image))
+        image = f"data:{mime};base64,{image}"
     return image, (str(token) if token else None)
 
 
@@ -383,13 +423,11 @@ def _sort_items(items: Optional[list]) -> list:
 
 def normalize_result(raw: dict) -> dict:
     raw = _unwrap_result(raw or {})
-
     sections = {}
     for key in ("videos", "audios", "muxed", "images"):
         items = [_norm_item(x) for x in (raw.get(key) or [])]
         sections[key] = _sort_items(items)
     sections["subtitles"] = [_norm_item(x) for x in (raw.get("subtitles") or [])]
-
     out = {
         "title": raw.get("title"),
         "cover": raw.get("cover") or raw.get("thumbnail") or raw.get("thumbnail_url"),
@@ -397,7 +435,6 @@ def normalize_result(raw: dict) -> dict:
         "source": raw.get("source") or raw.get("host") or raw.get("domain"),
         **sections,
     }
-
     if sections["videos"]:
         out["best_video"] = sections["videos"][0].get("url")
     if sections["audios"]:
@@ -412,6 +449,106 @@ def normalize_result(raw: dict) -> dict:
 
 
 # ─────────────────────────────────────────────────────────
+#  auto-OCR captcha flow
+# ─────────────────────────────────────────────────────────
+def _try_auto_captcha_parse(client: SnapWCClient, url: str, max_attempts: int = 2):
+    """
+    Generate captcha → OCR → verify → parse.
+    Returns: (raw_parsed, error_msg, manual_captcha_tuple_or_None)
+    """
+    last_manual = None  # (image, token)
+
+    for attempt in range(max_attempts):
+        try:
+            gen = client.captcha_generate()
+        except Exception as e:
+            return None, f"captcha generate failed: {e}", last_manual
+
+        image, token = _extract_captcha(gen)
+        if not image or not token:
+            return None, "captcha response malformed", None
+
+        last_manual = (image, token)
+        code = _solve_captcha_image(image)
+
+        if not code:
+            return None, "ocr_failed", last_manual
+
+        try:
+            vres = client.captcha_verify(token, code, url)
+            verify_ok = not (isinstance(vres, dict) and (vres.get("status") is False or vres.get("success") is False))
+        except Exception:
+            verify_ok = False
+
+        if not verify_ok:
+            # wrong captcha (OCR misread) → retry with fresh captcha
+            continue
+
+        # verified — try parse
+        try:
+            raw = client.parse_encrypted(url)
+            return raw, None, None
+        except SnapWCError as e:
+            if str(e) == "captcha_required":
+                # captcha required again mid-parse → retry
+                continue
+            return None, str(e), last_manual
+        except Exception as e:
+            return None, f"{type(e).__name__}: {e}", last_manual
+
+    return None, "captcha_failed", last_manual
+
+
+# ─────────────────────────────────────────────────────────
+#  GET URL extraction (fix for ?si=... truncation)
+# ─────────────────────────────────────────────────────────
+_KNOWN_SPLIT_PARAMS = (
+    "si", "v", "list", "feature", "t", "ab_channel", "pp",
+    "index", "start_radio", "playnext", "start", "fbclid", "igsh",
+)
+
+
+def _extract_url_from_get() -> str:
+    """
+    Handle URLs with embedded query params that Flask splits into separate args.
+    e.g. ?url=https://youtube.com/shorts/abc?si=xyz
+         Flask sees: url='https://youtube.com/shorts/abc', si='xyz'
+    We reconstruct to: https://youtube.com/shorts/abc?si=xyz
+    """
+    url = (request.args.get("url") or "").strip()
+    if not url:
+        return ""
+
+    # If URL already has "?", assume it was properly encoded
+    if "?" in url:
+        return url
+
+    # Try reconstruction using known split params in original order
+    raw_qs = request.query_string.decode("utf-8", errors="ignore")
+    # Find "url=" position, take everything after
+    idx = raw_qs.find("url=")
+    if idx < 0:
+        return url
+
+    tail = raw_qs[idx + 4:]
+    # Split by & and check for known URL params
+    parts = tail.split("&")
+    url_part = parts[0] if parts else ""
+    extra = []
+    for p in parts[1:]:
+        k = p.split("=", 1)[0]
+        if k in _KNOWN_SPLIT_PARAMS:
+            extra.append(p)
+
+    if extra:
+        # URL might have been truncated at "?" — append restored query
+        reconstructed = url + "?" + "&".join(extra)
+        return reconstructed
+
+    return url
+
+
+# ─────────────────────────────────────────────────────────
 #  routes
 # ─────────────────────────────────────────────────────────
 @app.route("/", methods=["GET"])
@@ -420,9 +557,12 @@ def home():
         "service": "SnapWC Downloader API",
         "status": "ok",
         "supports": ["videos", "audios", "muxed", "images", "subtitles"],
+        "ocr_available": _get_ocr() is not None,
+        "ocr_error": _OCR_STATE.get("error"),
         "endpoints": [
             "POST /api/download  body: {url, [session_token, captcha_token, captcha_code]}",
             "GET  /api/download?url=<video-url>",
+            "GET  /api/captcha-debug?url=<url>",
             "GET  /health",
         ],
         "captcha_session_ttl": SESSION_TTL,
@@ -431,24 +571,58 @@ def home():
 
 @app.route("/health", methods=["GET"])
 def health():
-    return jsonify({"ok": True, "time": int(time.time())})
+    ocr = _get_ocr()
+    return jsonify({
+        "ok": True,
+        "time": int(time.time()),
+        "ocr": "ok" if ocr is not None else _OCR_STATE.get("error") or "not loaded",
+    })
+
+
+@app.route("/api/captcha-debug", methods=["GET"])
+def api_captcha_debug():
+    """Debug endpoint: generate a captcha, OCR it, return both."""
+    client = SnapWCClient()
+    try:
+        client.visitor_init()
+    except Exception as e:
+        return jsonify({"step": "visitor_init", "error": str(e)}), 502
+    try:
+        gen = client.captcha_generate()
+    except Exception as e:
+        return jsonify({"step": "captcha_generate", "error": str(e)}), 502
+    image, token = _extract_captcha(gen)
+    code = _solve_captcha_image(image) if image else None
+    return jsonify({
+        "token": token,
+        "has_image": bool(image),
+        "image_preview": image[:120] + "..." if image and len(image) > 120 else image,
+        "ocr_code": code,
+        "ocr_available": _get_ocr() is not None,
+        "ocr_error": _OCR_STATE.get("error"),
+    })
 
 
 @app.route("/api/download", methods=["POST", "GET"])
 def api_download():
     if request.method == "GET":
-        body = {"url": request.args.get("url", "")}
+        url = _extract_url_from_get()
+        session_token = request.args.get("session_token")
+        captcha_token = request.args.get("captcha_token")
+        captcha_code = request.args.get("captcha_code")
+        auto_ocr = request.args.get("auto_captcha", "1") != "0"
     else:
         body = request.get_json(silent=True) or {}
+        url = (body.get("url") or "").strip()
+        session_token = body.get("session_token")
+        captcha_token = body.get("captcha_token")
+        captcha_code = body.get("captcha_code")
+        auto_ocr = body.get("auto_captcha", True)
 
-    url = (body.get("url") or "").strip()
     if not url:
         return jsonify({"success": False, "error": "url required"}), 400
 
-    session_token = body.get("session_token")
-    captcha_token = body.get("captcha_token")
-    captcha_code = body.get("captcha_code")
-
+    # ─── continue manual captcha flow ───
     if session_token:
         state = _decode_state(session_token)
         if not state:
@@ -471,14 +645,9 @@ def api_download():
 
         try:
             vres = client.captcha_verify(cap_token, captcha_code, url)
-            if isinstance(vres, dict) and (vres.get("status") is False or vres.get("success") is False):
-                return jsonify({
-                    "success": False, "captcha_required": True,
-                    "session_token": _encode_state(client.cookies_list(), url, cap_token),
-                    "captcha_token": cap_token,
-                    "error": "invalid captcha",
-                }), 400
+            ok = not (isinstance(vres, dict) and (vres.get("status") is False or vres.get("success") is False))
         except Exception as ve:
+            ok = False
             return jsonify({
                 "success": False, "captcha_required": True,
                 "session_token": _encode_state(client.cookies_list(), url, cap_token),
@@ -486,21 +655,36 @@ def api_download():
                 "error": f"captcha verify failed: {ve}",
             }), 502
 
-        try:
-            raw = client.parse_encrypted(url)
-            return jsonify({"success": True, **normalize_result(raw)})
-        except SnapWCError as e:
-            if str(e) == "captcha_required":
+        if not ok:
+            # wrong code — generate fresh captcha and return
+            try:
+                gen = client.captcha_generate()
+                image, new_token = _extract_captcha(gen)
+                return jsonify({
+                    "success": False, "captcha_required": True,
+                    "session_token": _encode_state(client.cookies_list(), url, new_token),
+                    "captcha_token": new_token,
+                    "captcha_image": image,
+                    "error": "invalid captcha — solve new one",
+                }), 400
+            except Exception:
                 return jsonify({
                     "success": False, "captcha_required": True,
                     "session_token": _encode_state(client.cookies_list(), url, cap_token),
                     "captcha_token": cap_token,
-                    "error": "captcha required again",
+                    "error": "invalid captcha",
                 }), 400
+
+        # verified — parse
+        try:
+            raw = client.parse_encrypted(url)
+            return jsonify({"success": True, **normalize_result(raw)})
+        except SnapWCError as e:
             return jsonify({"success": False, "error": str(e)}), 502
         except Exception as e:
             return jsonify({"success": False, "error": f"{type(e).__name__}: {e}"}), 500
 
+    # ─── fresh flow ───
     client = SnapWCClient()
 
     try:
@@ -513,49 +697,61 @@ def api_download():
     except Exception as e:
         return jsonify({"success": False, "error": f"captcha check failed: {e}"}), 502
 
-    if _captcha_required(req):
+    need_captcha = _captcha_required(req)
+
+    if not need_captcha:
+        # try direct parse
+        try:
+            raw = client.parse_encrypted(url)
+            return jsonify({"success": True, **normalize_result(raw)})
+        except SnapWCError as e:
+            if str(e) != "captcha_required":
+                return jsonify({"success": False, "error": str(e)}), 502
+            need_captcha = True
+        except Exception as e:
+            return jsonify({"success": False, "error": f"{type(e).__name__}: {e}"}), 500
+
+    if need_captcha:
+        # Try auto-OCR first
+        if auto_ocr:
+            raw, err, manual = _try_auto_captcha_parse(client, url, max_attempts=2)
+            if raw is not None:
+                return jsonify({"success": True, "captcha_auto_solved": True, **normalize_result(raw)})
+
+            # OCR failed — return captcha for manual solve
+            if manual:
+                image, token = manual
+                return jsonify({
+                    "success": False,
+                    "captcha_required": True,
+                    "session_token": _encode_state(client.cookies_list(), url, token),
+                    "captcha_token": token,
+                    "captcha_image": image,
+                    "error": err or "ocr_failed",
+                    "hint": "Auto OCR failed — solve manually and resend url + session_token + captcha_token + captcha_code.",
+                })
+            return jsonify({"success": False, "error": err or "captcha_failed"}), 502
+
+        # Auto-OCR disabled — generate captcha for manual solve
         try:
             gen = client.captcha_generate()
         except Exception as e:
             return jsonify({"success": False, "error": f"captcha generate failed: {e}"}), 502
-
         image, token = _extract_captcha(gen)
         if not image or not token:
             return jsonify({
                 "success": False, "error": "captcha response malformed",
-                "raw": str(gen)[:300],
             }), 502
-
         return jsonify({
             "success": False,
             "captcha_required": True,
             "session_token": _encode_state(client.cookies_list(), url, token),
             "captcha_token": token,
             "captcha_image": image,
-            "hint": "Resend url + session_token + captcha_token + captcha_code to /api/download.",
+            "hint": "Solve captcha and resend url + session_token + captcha_token + captcha_code.",
         })
 
-    try:
-        raw = client.parse_encrypted(url)
-        return jsonify({"success": True, **normalize_result(raw)})
-    except SnapWCError as e:
-        if str(e) == "captcha_required":
-            try:
-                gen = client.captcha_generate()
-                image, token = _extract_captcha(gen)
-                if image and token:
-                    return jsonify({
-                        "success": False, "captcha_required": True,
-                        "session_token": _encode_state(client.cookies_list(), url, token),
-                        "captcha_token": token,
-                        "captcha_image": image,
-                    })
-            except Exception:
-                pass
-            return jsonify({"success": False, "error": "captcha required"}), 400
-        return jsonify({"success": False, "error": str(e)}), 502
-    except Exception as e:
-        return jsonify({"success": False, "error": f"{type(e).__name__}: {e}"}), 500
+    return jsonify({"success": False, "error": "unreachable"}), 500
 
 
 @app.errorhandler(404)
@@ -568,7 +764,6 @@ def se(_):
     return jsonify({"success": False, "error": "internal_server_error"}), 500
 
 
-# Vercel WSGI entry point
 app = app
 
 if __name__ == "__main__":
